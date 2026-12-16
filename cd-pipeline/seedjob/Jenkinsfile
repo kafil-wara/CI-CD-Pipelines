@@ -1,0 +1,175 @@
+pipeline {
+    agent { label 'local-build-agent' }
+
+    parameters {
+        choice(name: 'ENVIRONMENT', choices: ['dev', 'qa'], description: 'Target environment')
+    }
+
+    environment {
+        REMOTE_HOST = 'k8s-host.redacted.local'
+        REMOTE_USER = 'redacted'
+        SSH_KEY_PATH = '/home/redacted/.ssh/kubectl_key'
+        GOOGLE_CHAT_WEBHOOK = credentials('devops-alerts-webhook')
+        PIPELINE_NAME = 'seedjob'
+
+        // ---- zot registry settings  ----
+        ZOT_REGISTRY = 'registry.redacted.local'
+        IMAGE_REPO   = 'redacted-platform-api' 
+        // If zot uses a self-signed cert or plain http behind TLS-terminator, set to false
+        ZOT_TLS_VERIFY = 'false'
+    }
+
+    stages {
+        stage('Configure Targets') {
+            steps {
+                script {
+                    if (params.ENVIRONMENT == 'dev') {
+                        env.TARGET_NS = 'redacted-dev'
+                        env.SEED_JOB_NAME = 'dev-redacted-platform-seed-job'
+                        env.HELM_CHART_DIR = '/home/redacted/redacted-deployments/redacted-local-deployments/clusters/local/versions/dev/redacted-platform'
+                        env.HELM_RELEASE_NAME = 'dev-redacted-platform'
+                    } else if (params.ENVIRONMENT == 'qa') {
+                        env.TARGET_NS = 'redacted-qa'
+                        env.SEED_JOB_NAME = 'qa-platform-seed-job'
+                        env.HELM_CHART_DIR = '/home/redacted/redacted-deployments/redacted-local-deployments/clusters/local/versions/qa/redacted-seed-job'
+                        env.HELM_RELEASE_NAME = 'qa-redacted-seed-job'
+                    } else {
+                        error "Unsupported environment: ${params.environment}"
+                    }
+                }
+            }
+        }
+
+        stage('Resolve Image Labels') {
+            steps {
+                script {
+                def imageTag = (params.ENVIRONMENT == 'dev') ? 'dev' : 'qa'
+                def imageRef = "${env.ZOT_REGISTRY}/${env.IMAGE_REPO}:${imageTag}"
+
+                def jsonLine = sh(
+                    returnStdout: true,
+                    script: """
+                    set -eu
+                    skopeo inspect --tls-verify=${env.ZOT_TLS_VERIFY} --config docker://${imageRef} | jq -c '{
+                        commit: (.config.Labels["org.opencontainers.image.revision"] // "N/A"),
+                        branch: (.config.Labels["org.opencontainers.image.source-branch"] // "N/A"),
+                        author: (.config.Labels["org.opencontainers.image.authors"] // "N/A")
+                    }'
+                    """
+                ).trim()
+
+                def meta = readJSON text: jsonLine
+                env.IMAGE_COMMIT = meta.commit
+                env.IMAGE_BRANCH = meta.branch
+                env.IMAGE_AUTHOR = meta.author
+
+                env.COMMIT_WITH_AUTHOR = "${env.IMAGE_COMMIT} - ${env.IMAGE_AUTHOR}"
+                }
+            }
+        }
+
+        stage('Run Seed Job') {
+            steps {
+                script {
+                    echo "Environment: ${params.ENVIRONMENT}"
+                    echo "Namespace: ${env.TARGET_NS}"
+                    echo "Job: ${env.SEED_JOB_NAME}"
+                    echo "Chart directory: ${env.HELM_CHART_DIR}"
+                    sh '''
+ssh -i "$SSH_KEY_PATH" -o StrictHostKeyChecking=no "$REMOTE_USER@$REMOTE_HOST" \
+  "SEED_JOB_NAME='$SEED_JOB_NAME' TARGET_NS='$TARGET_NS' HELM_CHART_DIR='$HELM_CHART_DIR' HELM_RELEASE_NAME='$HELM_RELEASE_NAME' bash -s" << 'ENDSSH'
+set -euo pipefail
+
+JOB_NAME="$SEED_JOB_NAME"
+NAMESPACE="$TARGET_NS"
+CHART_DIR="$HELM_CHART_DIR"
+HELM_RELEASE_NAME="$HELM_RELEASE_NAME"
+
+echo "Deleting existing job $JOB_NAME in namespace $NAMESPACE..."
+kubectl delete job "$JOB_NAME" -n "$NAMESPACE" --ignore-not-found=true
+
+echo "Waiting for job deletion to complete..."
+while kubectl get job "$JOB_NAME" -n "$NAMESPACE" >/dev/null 2>&1; do
+    echo "Job still deleting..."
+    sleep 5
+done
+
+echo "Running helm upgrade in $CHART_DIR..."
+cd "$CHART_DIR"
+helm upgrade --install "$HELM_RELEASE_NAME" -n "$NAMESPACE" .
+
+echo "Waiting for job $JOB_NAME to be created..."
+until kubectl get job "$JOB_NAME" -n "$NAMESPACE" >/dev/null 2>&1; do
+    echo "Job not created yet..."
+    sleep 5
+done
+
+echo "Waiting for job to complete..."
+while true; do
+    complete=$(kubectl get job "$JOB_NAME" -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.type=="Complete")].status}' 2>/dev/null || true)
+    failed=$(kubectl get job "$JOB_NAME" -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
+
+    if [ "$complete" = "True" ]; then
+        echo "Job completed successfully."
+        break
+    fi
+
+    if [ "$failed" = "True" ]; then
+        echo "Job failed."
+        kubectl logs -n "$NAMESPACE" -l job-name="$JOB_NAME" --tail=200 || true
+        exit 1
+    fi
+
+    echo "Job still running... showing recent logs"
+    kubectl logs -n "$NAMESPACE" -l job-name="$JOB_NAME" --tail=20 || true
+    sleep 10
+done
+
+echo "Final job logs:"
+kubectl logs -n "$NAMESPACE" -l job-name="$JOB_NAME" --tail=200 || true
+ENDSSH
+                    '''
+                }
+            }
+        }
+
+        stage('Notify Google Chat') {
+            steps {
+                script {
+                    def finishedAt = new Date().format("yyyy-MM-dd HH:mm:ss z")
+                    def commitInfo = env.COMMIT_WITH_AUTHOR?.trim() ? env.COMMIT_WITH_AUTHOR : 'N/A'
+                    def gitBranch = env.IMAGE_BRANCH?.trim() ? env.IMAGE_BRANCH : 'N/A'
+                    def message = """Deployed on ${params.ENVIRONMENT}
+==========================================
+Project: *${env.PIPELINE_NAME}*
+Branch: *${gitBranch}*
+Commit Info: *${commitInfo}*
+Environment: *${params.ENVIRONMENT}*
+Deployed At: ${finishedAt}
+Build: ${env.BUILD_URL}""".stripIndent()
+
+                    googlechatnotification message: message, url: env.GOOGLE_CHAT_WEBHOOK
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            script {
+                def failedAt = new Date().format("yyyy-MM-dd HH:mm:ss z")
+                def commitInfo = env.COMMIT_WITH_AUTHOR?.trim() ? env.COMMIT_WITH_AUTHOR : 'N/A'
+                def gitBranch = env.IMAGE_BRANCH?.trim() ? env.IMAGE_BRANCH : 'N/A'
+                def message = """Deployment failed on ${params.ENVIRONMENT}
+Project: *${env.PIPELINE_NAME}*
+Branch: *${gitBranch}*
+Commit Info: *${commitInfo}*
+Environment: *${params.ENVIRONMENT}*
+Failed At: ${failedAt}
+Build: ${env.BUILD_URL}""".stripIndent()
+
+                googlechatnotification message: message, url: env.GOOGLE_CHAT_WEBHOOK
+            }
+        }
+    }
+}

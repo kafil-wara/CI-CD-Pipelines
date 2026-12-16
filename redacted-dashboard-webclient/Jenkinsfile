@@ -1,0 +1,322 @@
+pipeline {
+    agent { label 'local-build-agent' }
+    
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'develop', description: 'Branch to build from')
+        string(name: 'COMMIT_HASH', defaultValue: '', description: 'Specific commit hash (leave empty for latest)')
+        choice(name: 'CLUSTER', choices: ['dev', 'qa', 'both'], description: 'Target cluster/environment')
+    }
+    
+    environment {
+        // **************************************************************
+        // PROJECT BASED SETTINGS START - NEEDS TO BE UPDATED PER PROJECT
+        // **************************************************************
+
+        DOCKERFILE_PATH = './Dockerfile'
+        PROJECT_NAME = 'redacted-dashboard-webclient'
+        REPO_URL = 'https://bitbucket.org/redacted/redacted-dashboard-webclient.git'
+
+        // ************************************************************
+        // PROJECT BASED SETTINGS END - NEEDS TO BE UPDATED PER PROJECT
+        // ************************************************************
+        
+                
+        PLATFORM_ECR_REPO = "123456789012.dkr.ecr.us-east-1.amazonaws.com/${PROJECT_NAME}"
+        LOCAL_REGISTRY = 'registry.redacted.local'
+        LOCAL_REGISTRY_REPO = "${PROJECT_NAME}"
+        DEPLOYED = 'false'
+    }
+    
+    stages {        
+        stage('Checkout Code') {
+            steps {
+                script {
+                    echo "Checking out code from branch: ${params.BRANCH}"
+                    
+                    if (params.COMMIT_HASH) {
+                        echo "Using specific commit hash: ${params.COMMIT_HASH}"
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: params.COMMIT_HASH]],
+                            userRemoteConfigs: [[
+                                url: env.REPO_URL,
+                                credentialsId: 'bitbucket-creds'
+                            ]]
+                        ])
+                    } else {
+                        echo "Using latest commit from branch"
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: "*/${params.BRANCH}"]],
+                            userRemoteConfigs: [[
+                                url: env.REPO_URL,
+                                credentialsId: 'bitbucket-creds'
+                            ]]
+                        ])
+                    }
+                    
+                    // Debug: check current directory
+                    sh 'pwd'
+                    sh 'git log -1 --oneline'
+                    
+                    // Get the actual commit hash after checkout
+                    def commitHash = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
+                    echo "Captured commit hash: ${commitHash}"
+                    
+                    def commitAuthor = sh(returnStdout: true, script: 'git log -1 --pretty=format:"%an"').trim()
+                    echo "Captured commit author: ${commitAuthor}"
+
+                    env.ACTUAL_COMMIT = commitHash
+                    env.COMMIT_AUTHOR = commitAuthor
+                    echo "Building commit: ${env.ACTUAL_COMMIT} by ${env.COMMIT_AUTHOR}"
+                     
+                    // Determine which environments to build
+                    def environments = params.CLUSTER == 'both' ? ['dev', 'qa'] : [params.CLUSTER]
+                    env.BUILD_ENVIRONMENTS = environments.join(',')
+                    echo "Building for environments: ${env.BUILD_ENVIRONMENTS}"
+                    
+                    //need to update the following lines as well
+                    // env.DOCKER_IMAGE = "${env.PLATFORM_ECR_REPO}:${params.CLUSTER}.${env.ACTUAL_COMMIT}"                    
+                    // env.LOCAL_DOCKER_IMAGE = "${env.LOCAL_REGISTRY}/${env.LOCAL_REGISTRY_REPO}:${params.CLUSTER}.${env.ACTUAL_COMMIT}"
+
+                    // env.DOCKER_IMAGE_CLUSTER = "${env.PLATFORM_ECR_REPO}:${params.CLUSTER}"
+                    // env.LOCAL_DOCKER_IMAGE_CLUSTER = "${env.LOCAL_REGISTRY}/${env.LOCAL_REGISTRY_REPO}:${params.CLUSTER}"
+                    
+                    // echo "ECR Docker image will be: ${env.DOCKER_IMAGE} & ${env.DOCKER_IMAGE_CLUSTER}"
+                    // echo "Local registry image will be: ${env.LOCAL_DOCKER_IMAGE} & ${env.LOCAL_DOCKER_IMAGE_CLUSTER}"
+                }
+            }
+        }
+
+        stage('Notify Build Start') {
+            steps {
+                script {
+                    sendGoogleChatNotification('STARTED')
+                }
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    // Build the image once with a temporary tag
+                    env.TEMP_IMAGE = "${env.PLATFORM_ECR_REPO}:build-${env.ACTUAL_COMMIT}"
+                    echo "Building Docker image: ${env.TEMP_IMAGE}"
+
+                    def environments = env.BUILD_ENVIRONMENTS.split(',') as List
+
+                    // If we are building for dev (dev or both), use docker build with build-arg
+                    def includesDev = environments.contains('dev')
+
+                    if (includesDev) {
+                        echo "Detected dev build in environments (${env.BUILD_ENVIRONMENTS}). Using docker build with --build-arg environment=dev"
+                        sh """
+                            docker buildx use dashboard
+                            docker buildx build --load --no-cache \
+                            --build-arg environment=dev \
+                            -t ${env.TEMP_IMAGE} \
+                            -f ${env.DOCKERFILE_PATH} \
+                            --label 'org.opencontainers.image.revision=${env.ACTUAL_COMMIT}' \
+                            --label 'org.opencontainers.image.source-branch=${params.BRANCH}' \
+                            --label 'org.opencontainers.image.authors=${env.COMMIT_AUTHOR}' \
+                            .
+                        """
+                    } else {
+                        echo "No dev build detected (${env.BUILD_ENVIRONMENTS}). Using docker buildx"
+                        sh """
+                            docker buildx use dashboard
+                            docker buildx build --load --no-cache \
+                            -t ${env.TEMP_IMAGE} \
+                            -f ${env.DOCKERFILE_PATH} \
+                            --label 'org.opencontainers.image.revision=${env.ACTUAL_COMMIT}' \
+                            --label 'org.opencontainers.image.source-branch=${params.BRANCH}' \
+                            --label 'org.opencontainers.image.authors=${env.COMMIT_AUTHOR}' \
+                            .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Tag Docker Images') {
+            steps {
+                script {
+                    echo "Tagging Docker images for ECR and Local Registry..."
+                    
+                    def environments = env.BUILD_ENVIRONMENTS.split(',')
+                    
+                    echo "=========================================================================="
+                    echo "Images being created:"
+                    
+                    environments.each { cluster ->
+                        def ecrImageCommit = "${env.PLATFORM_ECR_REPO}:${cluster}.${env.ACTUAL_COMMIT}"
+                        def ecrImageCluster = "${env.PLATFORM_ECR_REPO}:${cluster}"
+                        def localImageCommit = "${env.LOCAL_REGISTRY}/${env.LOCAL_REGISTRY_REPO}:${cluster}.${env.ACTUAL_COMMIT}"
+                        def localImageCluster = "${env.LOCAL_REGISTRY}/${env.LOCAL_REGISTRY_REPO}:${cluster}"
+                        
+                        sh """
+                        docker tag ${env.TEMP_IMAGE} ${ecrImageCommit}
+                        docker tag ${env.TEMP_IMAGE} ${ecrImageCluster}
+                        docker tag ${env.TEMP_IMAGE} ${localImageCommit}
+                        docker tag ${env.TEMP_IMAGE} ${localImageCluster}
+                        
+                        echo "ECR Image (${cluster}): ${ecrImageCommit}"
+                        echo "ECR Image Cluster Tag (${cluster}): ${ecrImageCluster}"
+                        echo "Local Registry Image (${cluster}): ${localImageCommit}"
+                        echo "Local Registry Cluster Tag (${cluster}): ${localImageCluster}"
+                        echo "--------------------------------------------------------------------------"
+                        """
+                        
+                        // Store image names in environment for later stages
+                        env."ECR_IMAGE_COMMIT_${cluster.toUpperCase()}" = ecrImageCommit
+                        env."ECR_IMAGE_CLUSTER_${cluster.toUpperCase()}" = ecrImageCluster
+                        env."LOCAL_IMAGE_COMMIT_${cluster.toUpperCase()}" = localImageCommit
+                        env."LOCAL_IMAGE_CLUSTER_${cluster.toUpperCase()}" = localImageCluster
+                    }
+                    
+                    echo "=========================================================================="
+                }
+            }
+        }
+
+        stage('Push to Local Registry') {
+            steps {
+                script {
+                    def environments = env.BUILD_ENVIRONMENTS.split(',')
+                    
+                    environments.each { cluster ->
+                        def localImageCommit = env."LOCAL_IMAGE_COMMIT_${cluster.toUpperCase()}"
+                        def localImageCluster = env."LOCAL_IMAGE_CLUSTER_${cluster.toUpperCase()}"
+                        
+                        echo "Pushing ${localImageCommit}..."
+                        sh "docker push ${localImageCommit}"
+                        
+                        echo "Pushing ${localImageCluster}..."
+                        sh "docker push ${localImageCluster}"
+                    }
+                }
+            }
+        }
+        
+        stage('Login to AWS ECR') {
+            steps {
+                echo "Logging in to AWS ECR..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    sh """
+                    aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin ${env.PLATFORM_ECR_REPO}
+                    """
+                }
+            }
+        }
+
+        stage('Push Docker Images to ECR') {
+            steps {
+                script {
+                    def environments = env.BUILD_ENVIRONMENTS.split(',')
+                    
+                    environments.each { cluster ->
+                        def ecrImageCommit = env."ECR_IMAGE_COMMIT_${cluster.toUpperCase()}"
+                        def ecrImageCluster = env."ECR_IMAGE_CLUSTER_${cluster.toUpperCase()}"
+                        
+                        echo "Pushing ${ecrImageCommit}..."
+                        sh "docker push ${ecrImageCommit}"
+                        
+                        echo "Pushing ${ecrImageCluster}..."
+                        sh "docker push ${ecrImageCluster}"
+                    }
+                }
+            }
+        }        
+
+        stage('Clean Up Docker Images') {
+            steps {
+                script {
+                    echo "Cleaning up Docker images..."
+                    def environments = env.BUILD_ENVIRONMENTS.split(',')
+                    
+                    def cleanupCommands = ["docker rmi ${env.TEMP_IMAGE} || true"]
+                    
+                    environments.each { cluster ->
+                        cleanupCommands << "docker rmi ${env."ECR_IMAGE_COMMIT_${cluster.toUpperCase()}"} || true"
+                        cleanupCommands << "docker rmi ${env."ECR_IMAGE_CLUSTER_${cluster.toUpperCase()}"} || true"
+                        cleanupCommands << "docker rmi ${env."LOCAL_IMAGE_COMMIT_${cluster.toUpperCase()}"} || true"
+                        cleanupCommands << "docker rmi ${env."LOCAL_IMAGE_CLUSTER_${cluster.toUpperCase()}"} || true"
+                    }
+                    
+                    sh cleanupCommands.join('\n')
+                }
+            }
+        }
+
+        stage('Trigger CD Pipeline') {
+            when {
+                expression { params.CLUSTER == 'dev' }
+            }
+            steps {
+                script {
+                    env.DEPLOYED = 'true'
+                    def cdJob = 'dashboard-deployment'
+                    def commitWithAuthor = "${env.ACTUAL_COMMIT} (${env.COMMIT_AUTHOR})"
+                    build job: cdJob, parameters: [
+                        string(name: 'ENVIRONMENT', value: params.CLUSTER)
+                    ]
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                def status = (env.DEPLOYED == 'true') ? 'DEPLOYED' : 'SUCCESS'
+                sendGoogleChatNotification(status)
+            }
+        }
+        failure {
+            script {
+                sendGoogleChatNotification('FAILED')
+            }
+        }
+    }
+}
+
+
+def sendGoogleChatNotification(String status) {
+    def emoji = status == 'STARTED' ? '🚀' :
+                status == 'SUCCESS' ? '✅' :
+                status == 'DEPLOYED' ? '📦' : '❌'
+    def jobName = env.JOB_NAME
+    def buildNumber = env.BUILD_NUMBER
+    
+    def branchName = env.GIT_BRANCH ?: params.BRANCH ?: 'N/A'
+    def commitHash = env.ACTUAL_COMMIT ?: (env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : (params.COMMIT_HASH ? params.COMMIT_HASH.take(7) : 'latest'))
+    def clusterName = params.CLUSTER ?: 'N/A'
+    
+    def buildUrl = env.BUILD_URL
+
+    def triggeredBy = 'Unknown'
+    def buildCause = currentBuild.getBuildCauses()
+    
+    if (buildCause) {
+        if (buildCause[0]._class == 'hudson.model.Cause$UserIdCause') {
+            triggeredBy = buildCause[0].userName ?: buildCause[0].userId ?: 'Manual User'
+        } else if (buildCause[0]._class?.contains('TimerTrigger')) {
+            triggeredBy = 'Scheduled Timer'
+        } else if (buildCause[0]._class?.contains('SCMTrigger')) {
+            triggeredBy = 'SCM Change'
+        } else {
+            triggeredBy = buildCause[0].shortDescription ?: 'Unknown'
+        }
+    }
+
+    
+    withCredentials([string(credentialsId: 'devops-alerts-webhook', variable: 'WEBHOOK_URL')]) {
+        sh """
+            curl -sX POST -H 'Content-Type: application/json' \
+            -d '{
+                "text": "${emoji} *Build ${status}*\\nProject: *${jobName}*\\nBranch: *${branchName}*\\nCommit: *${commitHash} (${env.COMMIT_AUTHOR})*\\nEnvironment: *${clusterName}*\\nTriggered By: *${triggeredBy}*\\nBuild: *#${buildNumber}*\\nURL: ${buildUrl}"
+            }' \
+            \${WEBHOOK_URL}
+        """
+    }
+}

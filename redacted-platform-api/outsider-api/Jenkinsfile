@@ -1,0 +1,162 @@
+pipeline {
+    agent { label 'local-build-agent' }
+
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'develop', description: 'Branch to build')
+        string(name: 'COMMIT_HASH', defaultValue: '', description: 'Specific commit hash of Platform-api repo (leave empty for latest)')
+        choice(name: 'ENVIRONMENT', choices: ['NonProd/QA', 'NonProd/DEV','Prod/L2', 'Prod/Live', 'Prod/Staging', 'NonProd/UAT', 'Test', 'Region2/Live', 'Region2/V1'], description: 'Deployment environment')
+    }
+
+    environment {
+        // Set repository URLs (update these as needed)
+        JOB_REPO_URL         = 'https://bitbucket.org/redacted/redacted-platform-api.git'
+        DEPLOYMENT_REPO_URL  = 'https://bitbucket.org/redacted/redacted-outsider-deployment.git'
+        // Set branch names if different
+        // BRANCH = "${params.BRANCH}"
+        // Set destination directory inside deployment repo
+        // DEPLOY_TARGET_DIR = './'
+    }
+
+    stages {
+        stage('Notify Build Start') {
+            steps {
+                script {
+                    sendGoogleChatNotification('STARTED')
+                }
+            }
+        }
+        stage('Checkout Repositories') {
+            steps {
+                // Checkout the job repository into a subdirectory
+                dir('platform-monolith') {
+                    script {
+                        echo "Checking out code from branch: ${params.BRANCH}"
+                        if (params.COMMIT_HASH) {
+                            echo "Using specific commit hash: ${params.COMMIT_HASH}"
+                            checkout([
+                                $class: 'GitSCM',
+                                branches: [[name: params.COMMIT_HASH]],
+                                userRemoteConfigs: [[url: "${JOB_REPO_URL}", credentialsId: "bitbucket-push-pull-creds"]]
+                            ])
+                        } else {
+                            echo "Using latest commit from branch"
+                            checkout([
+                                $class: 'GitSCM',
+                                branches: [[name: "*/${params.BRANCH}"]],
+                                userRemoteConfigs: [[url: "${JOB_REPO_URL}", credentialsId: "bitbucket-push-pull-creds"]]
+                            ])
+                        }
+                    }
+                }
+                // Checkout the deployment repository into a separate folder
+                dir('outsider-deployment') {
+                    checkout([$class: 'GitSCM',
+                              branches: [[name: "master"]],
+                              userRemoteConfigs: [[url: "${DEPLOYMENT_REPO_URL}", credentialsId: "bitbucket-push-pull-creds"]]
+                    ])
+                }
+            }
+        }
+        stage('Remove Files') {
+            steps {
+                // Remove files used for local testing - these files causes build failure
+                dir('platform-monolith/Redacted.Platform.Api/Applications/Redacted.Outsider.Api') {
+                    sh 'rm -f appsettings.Development.json appsettings.json Aspose.PDF.lic Aspose.PDF.NET.lic Aspose.Slides.NET.lic Aspose.Words.NET.lic Redacted.Outsider.Api.http'
+                    sh 'rm -f ./../Redacted.Platform.Api/appsettings.json ./../../Redacted.DataModeling/appsettings.json'
+                    // sh 'rm -rf Resources'
+                    // sh 'yum install tree'
+                    // sh 'tree ./'
+                }
+            }
+        }
+        stage('Build Project') {
+            steps {
+                // Run dotnet build in the outsider-job repository
+                dir('platform-monolith/Redacted.Platform.Api/Applications/Redacted.Outsider.Api') {
+                    sh '''
+                        dotnet publish Redacted.Outsider.Api.csproj \
+                        -c Release \
+                        -f net10.0 \
+                        -r win-x64 \
+                        --self-contained false \
+                        -p:TargetFramework=net10.0
+                    '''
+                }
+            }
+        }
+        stage('Post Build config cleanup') {
+            steps {
+                dir('platform-monolith/Redacted.Platform.Api/Applications/Redacted.Outsider.Api/bin/Release/net10.0/win-x64/publish/') {
+                    sh 'rm -f appsettings.json'
+                }
+            }
+        }
+        stage('Copy Build Artifacts') {
+            steps {
+                script {
+                    sh """
+                        mkdir -p outsider-deployment/${params.ENVIRONMENT}/Redacted.Outsider.Api/
+                        cp -Rf platform-monolith/Redacted.Platform.Api/Applications/Redacted.Outsider.Api/bin/Release/net10.0/win-x64/publish/* outsider-deployment/${params.ENVIRONMENT}/Redacted.Outsider.API/
+                    """
+                }
+            }
+        }
+
+        stage('Commit and Push Changes') {
+            steps {
+                dir('outsider-deployment') {
+                    withCredentials([usernamePassword(credentialsId: 'bitbucket-push-pull-creds', usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+                        sh """
+                            git config user.email "jenkins@redacted.local"
+                            git config user.name "Jenkins CI"
+                            
+                            # Set the remote URL with credentials
+                            git remote set-url origin https://${GIT_USERNAME}:${GIT_PASSWORD}@bitbucket.org/redacted/redacted-outsider-deployment.git
+                            
+                            git checkout -B master
+                            git add .
+                            git commit -m "Update build files from Jenkins - Env - ${params.ENVIRONMENT}" || true
+                            git push -f origin master
+                        """
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                sendGoogleChatNotification('SUCCESS')
+            }
+        }
+        failure {
+            script {
+                sendGoogleChatNotification('FAILED')
+            }
+        }
+    }
+}
+
+
+def sendGoogleChatNotification(String status) {
+    def emoji = status == 'STARTED' ? '🚀' : (status == 'SUCCESS' ? '✅' : '❌')
+    def jobName = env.JOB_NAME
+    def buildNumber = env.BUILD_NUMBER
+    
+    // For STARTED: use parameters, for SUCCESS/FAILED: use actual git info
+    def branchName = env.GIT_BRANCH ?: params.BRANCH ?: 'N/A'
+    def commitHash = env.ACTUAL_COMMIT ?: (env.GIT_COMMIT ? env.GIT_COMMIT.take(7) : (params.COMMIT_HASH ? params.COMMIT_HASH.take(7) : 'latest'))
+    
+    def buildUrl = env.BUILD_URL
+    
+    withCredentials([string(credentialsId: 'devops-alerts-webhook', variable: 'WEBHOOK_URL')]) {
+        sh """
+            curl -sX POST -H 'Content-Type: application/json' \
+            -d '{
+                "text": "${emoji} *Build ${status}*\\nProject: *${jobName}*\\nBranch: *${branchName}*\\nCommit: *${commitHash}*\\nBuild: *#${buildNumber}*\\nURL: ${buildUrl}"
+            }' \
+            \${WEBHOOK_URL}
+        """
+    }
+}

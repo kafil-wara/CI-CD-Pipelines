@@ -1,0 +1,699 @@
+// ONLY TAG BASED PIPELINE 
+// ONLY PUSHES WITH TAGS WILL BE BUILT(needs to be configured on jenkins)
+// FOR DEPLOYMENT, MUST CONTAIN APPROPRIATE DEPLOY TAG AS SET IN THE ENVIRONMENT VARIABLES
+// FOR DEPLOYMENT, TAG MUST CONTAIN DEV OR QA KEYWORD, WILL BE DEPLOYED TO THAT CLUSTER
+// IF THE SAME PUSH IS REQUIRED TO BE DEPLOYED ON BOTH DEV & QA, PUSH 2 SEPARATE TAGS FOR EACH CLUSTER
+// DO NOT PUSH TO REPO WITH TAGS CONTAINING BOTH 'QA' & 'DEV' KEYWORD
+
+
+pipeline {
+    agent { label 'docker-build-machine' }
+
+    environment {
+        AWS_REGION = credentials('AWS_REGION_SINGAPORE')
+        AWS_ACCOUNT_ID = credentials('AWS_ACCOUNT_ID')
+        IMAGE_TAG = "dev-${env.GIT_COMMIT.substring(0,8)}"
+        S3_BUCKET_NAME = credentials('S3_BUCKET_NAME_CICD')
+        HELM_RELEASE_NAME = credentials('HELM_RELEASE_NAME_CICD')
+        NAMESPACE = credentials('DEV_K8S_NAMESPACE')
+        HELM_CHART_DIRECTORY = "/home/ec2-user/helm" // TODO: parameterise later
+        //need to update tags in helm chart
+        DEPLOY_TAG = "deploy"
+        DEPLOYED = false
+    }
+
+    stages {
+        stage('Set Environment Variables') {
+            steps {
+                script {
+                    def authorEmail = sh(script: "git log -1 --pretty=format:'%ae'", returnStdout: true).trim()
+
+                    echo "Commit was pushed by: ${authorEmail}"    
+                    env.AUTHOR_EMAIL = authorEmail                
+                    
+                    def repoName = GIT_URL.tokenize('/').last().replace('.git', '')
+                    echo "Repository Name: ${repoName}, Branch: ${env.BRANCH_NAME}, Tag: ${env.TAG_NAME}"
+
+                    def helmTemplateName = repoName.split('-').drop(1).collect { 
+                        it.capitalize() 
+                    }.join('')
+                    helmTemplateName = helmTemplateName[0].toLowerCase() + helmTemplateName.substring(1)
+
+                    echo "Extracted API Name for Helm template: ${helmTemplateName}"
+
+                    env.REPO_NAME = repoName
+
+                    env.PLATFORM_ECR_REPO_NAME = "redacted-platform-api"
+                    env.SEED_JOB_ECR_REPO_NAME = "redacted-seed-job"
+                    env.SPREADSHEET_ECR_REPO_NAME = "redacted-spreadsheet-job"
+
+                    env.HELM_TEMPLATE_NAME = helmTemplateName
+                    env.PLATFORM_ECR_REPO = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/redacted-platform-api"
+                    env.SEED_JOB_ECR_REPO = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/redacted-seed-job"
+                    env.SPREADSHEET_ECR_REPO = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/redacted-spreadsheet-job"
+
+                    env.PLATFORM_DOCKER_IMAGE = "${env.PLATFORM_ECR_REPO}:${env.IMAGE_TAG}"
+                    env.SEED_JOB_DOCKER_IMAGE = "${env.SEED_JOB_ECR_REPO}:${env.IMAGE_TAG}"
+                    env.SPREADSHEET_DOCKER_IMAGE = "${env.SPREADSHEET_ECR_REPO}:${env.IMAGE_TAG}"
+
+                    // Send mail to the author
+                    emailext subject: "Jenkins Build Started. ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}", body: "Hello,\n\nYour push triggered a Jenkins build for ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}. You will be notified once it completes.\n\nCheck the Build details here:\n${env.BUILD_URL}\n\nRegards,\nDevOps", to: env.AUTHOR_EMAIL
+                }
+            }
+        }
+
+        // stage('Unit Test') {
+        //     steps {
+        //         script {
+        //             // Find the correct directory matching Redacted.*.Api
+        //             def apiDir = sh(
+        //                 script: "find . -type d -name 'Redacted.*.Api' | head -n 1",
+        //                 returnStdout: true
+        //             ).trim()
+        //             if (apiDir) {
+        //                 echo "Found API directory: ${apiDir}"
+        //                 dir(apiDir) {
+        //                     // Define dynamic test results file name
+        //                     def resultsFile = "testResult-${env.HELM_TEMPLATE_NAME}-${env.IMAGE_TAG}.trx"
+        //                     env.UNIT_TEST_RESULT = resultsFile
+                            
+        //                     // Get the full path of the API directory
+        //                     def apiDirFullPath = sh(
+        //                         script: "pwd",
+        //                         returnStdout: true
+        //                     ).trim()
+                            
+        //                     // Construct the full path to the test results file
+        //                     env.TEST_RESULTS_FILE = "${apiDirFullPath}/Tests/TestResults/${resultsFile}"
+        //                     echo "Test results file will be saved at: ${env.TEST_RESULTS_FILE}"
+                            
+        //                     // Run tests and save the results
+        //                     def unitTestResult = sh(
+        //                         script: "dotnet test --logger:\"trx;LogFileName=${env.TEST_RESULTS_FILE}\"",
+        //                         returnStdout: true
+        //                     ).trim()
+                            
+        //                     // // Check the exit status explicitly
+        //                     // def exitCode = sh(
+        //                     //     script: "echo \${?}",
+        //                     //     returnStdout: true
+        //                     // ).trim()
+                            
+        //                     // // Log the output
+        //                     // echo "Exit Code: ${exitCode}"
+        //                     // echo "Test Output:\n${unitTestResult}"
+                            
+        //                     // Store the output in an environment variable
+        //                     env.UNIT_TEST_RESULTS = unitTestResult
+        //                     // Add the test results as a snippet for notifications
+        //                     env.UNIT_TEST_SNIPPET = """Test execution summary:\n```\n${unitTestResult}\n```"""
+                            
+        //                     // If needed, fail the stage explicitly based on the exit code
+        //                     // if (exitCode != "0") {
+        //                     //     error "Unit tests failed. See console output above for details."
+        //                     // }
+        //                 }
+        //             } else {
+        //                 error "No directory matching 'Redacted.*.Api' was found."
+        //             }
+        //         }
+        //     }
+        // }
+
+
+
+
+        stage('Build Platform API') {
+            steps {
+                echo 'Building Redacted.Platform.Api image...'
+                dir('Redacted.Platform.Api') {
+                    sh "docker build -t ${env.PLATFORM_DOCKER_IMAGE} -f Applications/Redacted.Platform.Api/Dockerfile ."
+                }
+            }
+        }
+        stage('Build Seed Job') {
+            steps {
+                echo 'Building Redacted.Seed.Job image...'
+                dir('Redacted.Platform.Api') {
+                    sh "docker build -t ${env.SEED_JOB_DOCKER_IMAGE} -f Applications/Redacted.Seed.Job/Dockerfile ."
+                }
+            }
+        }
+        stage('Build Spreadsheet Job') {
+            steps {
+                echo 'Building Redacted.Spreadsheet.Job image...'
+                dir('Redacted.Platform.Api') {
+                    sh "docker build -t ${env.SPREADSHEET_DOCKER_IMAGE} -f Applications/Redacted.Spreadsheet.Job/Dockerfile ."
+                }
+            }
+        }
+
+        stage('Login to AWS ECR') {
+            steps {
+                echo "Logging in to AWS ECR..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    sh """
+                    aws ecr get-login-password --region ${env.AWS_REGION} | docker login --username AWS --password-stdin ${env.PLATFORM_ECR_REPO}
+                    """
+                }
+            }
+        }
+
+        stage('Push Platform API Docker Image to ECR') {
+            steps {
+                echo "Pushing Docker image ${env.PLATFORM_DOCKER_IMAGE} to ECR..."
+                script {
+                    def pushOutput = sh(
+                        script: "docker push ${env.PLATFORM_DOCKER_IMAGE}",
+                        returnStdout: true
+                    ).trim()
+                    echo "Docker push output:\n${pushOutput}"
+
+                    // Extract the digest (e.g., sha256:abc123...)
+                    def digestMatch = pushOutput =~ /digest:\s(sha256:[a-f0-9]+)/
+                    if (digestMatch) {
+                        env.PLATFORM_IMAGE_DIGEST = digestMatch[0][1]
+                        echo "Image digest captured: ${env.PLATFORM_IMAGE_DIGEST}"
+                    } else {
+                        error("Failed to capture the image digest.")
+                    }
+                }
+            }
+        }
+
+        stage('Push Seed Job Docker Image to ECR') {
+            steps {
+                echo "Pushing Docker image ${env.SEED_JOB_DOCKER_IMAGE} to ECR..."
+                script {
+                    def pushOutput = sh(
+                        script: "docker push ${env.SEED_JOB_DOCKER_IMAGE}",
+                        returnStdout: true
+                    ).trim()
+                    echo "Docker push output:\n${pushOutput}"
+
+                    // Extract the digest (e.g., sha256:abc123...)
+                    def digestMatch = pushOutput =~ /digest:\s(sha256:[a-f0-9]+)/
+                    if (digestMatch) {
+                        env.SEED_JOB_IMAGE_DIGEST = digestMatch[0][1]
+                        echo "Image digest captured: ${env.SEED_JOB_IMAGE_DIGEST}"
+                    } else {
+                        error("Failed to capture the image digest.")
+                    }
+                }
+            }
+        }
+
+        stage('Push Spreadsheet Job Docker Image to ECR') {
+            steps {
+                echo "Pushing Docker image ${env.SPREADSHEET_DOCKER_IMAGE} to ECR..."
+                script {
+                    def pushOutput = sh(
+                        script: "docker push ${env.SPREADSHEET_DOCKER_IMAGE}",
+                        returnStdout: true
+                    ).trim()
+                    echo "Docker push output:\n${pushOutput}"
+
+                    // Extract the digest (e.g., sha256:abc123...)
+                    def digestMatch = pushOutput =~ /digest:\s(sha256:[a-f0-9]+)/
+                    if (digestMatch) {
+                        env.SPREADSHEET_IMAGE_DIGEST = digestMatch[0][1]
+                        echo "Image digest captured: ${env.SPREADSHEET_IMAGE_DIGEST}"
+                    } else {
+                        error("Failed to capture the image digest.")
+                    }
+                }
+            }
+        }
+
+        stage('Clean Up') {
+            steps {
+                echo "Cleaning up Docker images..."
+                sh "docker rmi ${env.PLATFORM_DOCKER_IMAGE}"
+                sh "docker rmi ${env.SEED_JOB_DOCKER_IMAGE}"
+                sh "docker rmi ${env.SPREADSHEET_DOCKER_IMAGE}"
+            }
+        }
+
+        stage('Scan Platform Docker Image') {
+            steps {
+                echo "Initiating scan for Docker image ${env.PLATFORM_DOCKER_IMAGE}..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    script {
+                        try {
+                            // Start the image scan
+                            def startScanCommand = """
+                                aws ecr start-image-scan \
+                                --repository-name ${env.PLATFORM_ECR_REPO_NAME} \
+                                --image-id imageDigest=${env.PLATFORM_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                                --region ${AWS_REGION}
+                            """
+                            def startScanOutput = sh(script: startScanCommand, returnStdout: true).trim()
+                            echo "Scan initiated: ${startScanOutput}"
+                        } catch (Exception e) {
+                            if (e.message.contains("ScanAlreadyExistsException")) {
+                                echo "Scan already in progress for image ${env.PLATFORM_DOCKER_IMAGE}. Proceeding to wait for completion."
+                            }
+                            if (e.message.contains("LimitExceededException")) {
+                                echo "Image ${env.PLATFORM_DOCKER_IMAGE} has already been scanned. Skipping...."
+                            } 
+                            else {
+                                error "Failed to start image scan: ${e.message}"
+                            }
+                        }
+
+                        // Wait for the scan to complete
+                        def waitCommand = """
+                            aws ecr wait image-scan-complete \
+                            --repository-name ${env.PLATFORM_ECR_REPO_NAME} \
+                            --image-id imageDigest=${env.PLATFORM_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                            --region ${AWS_REGION}
+                        """
+                        try {
+                            sh(script: waitCommand)
+                            echo "Scan completed for image ${env.PLATFORM_DOCKER_IMAGE}."
+                        } catch (Exception e) {
+                            error "Failed while waiting for image scan completion: ${e.message}"
+                        }
+
+                        // Fetch the scan findings
+                        def describeCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.PLATFORM_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.PLATFORM_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findings
+                        """
+
+                        def getCriticalSeverityIssueCountCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.PLATFORM_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.PLATFORM_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findingSeverityCounts.CRITICAL
+                        """
+
+                        def imageScanFindings = sh(script: describeCommand, returnStdout: true)
+                        def getCriticalSeverityIssueCount = sh(script: getCriticalSeverityIssueCountCommand, returnStdout: true)
+
+                        def countStr = getCriticalSeverityIssueCount.trim()
+                        def count = (countStr == "null" || countStr == "") ? 0 : countStr.toInteger()
+
+                        def filePath = "scan_finding_criticals.json"
+
+                        writeFile file: filePath, text:"${imageScanFindings}"
+
+                        def issuesWithCriticalSeverity = sh(script: "jq '.[0:${count}]' ${filePath}", returnStdout: true).trim()
+
+                        env.PLATFORM_SCAN_FINDINGS = issuesWithCriticalSeverity
+
+                        echo "__________________________________image scan complete, printing severity counts____________________________________________"
+                        echo "Severity Counts: ${env.PLATFORM_SCAN_FINDINGS}"
+
+                        echo "__________________________________image scan STAGE COMPLETE____________________________________________"
+
+                    }
+                }
+            }
+        }
+
+        stage('Scan Seed Job Docker Image') {
+            steps {
+                echo "Initiating scan for Docker image ${env.SEED_JOB_DOCKER_IMAGE}..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    script {
+                        try {
+                            // Start the image scan
+                            def startScanCommand = """
+                                aws ecr start-image-scan \
+                                --repository-name ${env.SEED_JOB_ECR_REPO_NAME} \
+                                --image-id imageDigest=${env.SEED_JOB_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                                --region ${AWS_REGION}
+                            """
+                            def startScanOutput = sh(script: startScanCommand, returnStdout: true).trim()
+                            echo "Scan initiated: ${startScanOutput}"
+                        } catch (Exception e) {
+                            if (e.message.contains("ScanAlreadyExistsException")) {
+                                echo "Scan already in progress for image ${env.SEED_JOB_DOCKER_IMAGE}. Proceeding to wait for completion."
+                            }
+                            if (e.message.contains("LimitExceededException")) {
+                                echo "Image ${env.SEED_JOB_DOCKER_IMAGE} has already been scanned. Skipping...."
+                            } 
+                            else {
+                                error "Failed to start image scan: ${e.message}"
+                            }
+                        }
+
+                        // Wait for the scan to complete
+                        def waitCommand = """
+                            aws ecr wait image-scan-complete \
+                            --repository-name ${env.SEED_JOB_ECR_REPO_NAME} \
+                            --image-id imageDigest=${env.SEED_JOB_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                            --region ${AWS_REGION}
+                        """
+                        try {
+                            sh(script: waitCommand)
+                            echo "Scan completed for image ${env.SEED_JOB_DOCKER_IMAGE}."
+                        } catch (Exception e) {
+                            error "Failed while waiting for image scan completion: ${e.message}"
+                        }
+
+                        // Fetch the scan findings
+                        def describeCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.SEED_JOB_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.SEED_JOB_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findings
+                        """
+
+                        def getCriticalSeverityIssueCountCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.SEED_JOB_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.SEED_JOB_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findingSeverityCounts.CRITICAL
+                        """
+
+                        def imageScanFindings = sh(script: describeCommand, returnStdout: true)
+                        def getCriticalSeverityIssueCount = sh(script: getCriticalSeverityIssueCountCommand, returnStdout: true)
+
+                        def countStr = getCriticalSeverityIssueCount.trim()
+                        def count = (countStr == "null" || countStr == "") ? 0 : countStr.toInteger()
+
+                        def filePath = "scan_finding_criticals.json"
+
+                        writeFile file: filePath, text:"${imageScanFindings}"
+
+                        def issuesWithCriticalSeverity = sh(script: "jq '.[0:${count}]' ${filePath}", returnStdout: true).trim()
+
+                        env.SEED_JOB_SCAN_FINDINGS = issuesWithCriticalSeverity
+
+                        echo "__________________________________image scan complete, printing severity counts____________________________________________"
+                        echo "Severity Counts: ${env.SEED_JOB_SCAN_FINDINGS}"
+
+                        echo "__________________________________image scan STAGE COMPLETE____________________________________________"
+                    }
+                }
+            }
+        }
+
+        stage('Scan Spreadsheet Docker Image') {
+            steps {
+                echo "Initiating scan for Docker image ${env.SPREADSHEET_DOCKER_IMAGE}..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    script {
+                        try {
+                            // Start the image scan
+                            def startScanCommand = """
+                                aws ecr start-image-scan \
+                                --repository-name ${env.SPREADSHEET_ECR_REPO_NAME} \
+                                --image-id imageDigest=${env.SPREADSHEET_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                                --region ${AWS_REGION}
+                            """
+                            def startScanOutput = sh(script: startScanCommand, returnStdout: true).trim()
+                            echo "Scan initiated: ${startScanOutput}"
+                        } catch (Exception e) {
+                            if (e.message.contains("ScanAlreadyExistsException")) {
+                                echo "Scan already in progress for image ${env.SPREADSHEET_DOCKER_IMAGE}. Proceeding to wait for completion."
+                            }
+                            if (e.message.contains("LimitExceededException")) {
+                                echo "Image ${env.SPREADSHEET_DOCKER_IMAGE} has already been scanned. Skipping...."
+                            } 
+                            else {
+                                error "Failed to start image scan: ${e.message}"
+                            }
+                        }
+
+                        // Wait for the scan to complete
+                        def waitCommand = """
+                            aws ecr wait image-scan-complete \
+                            --repository-name ${env.SPREADSHEET_ECR_REPO_NAME} \
+                            --image-id imageDigest=${env.SPREADSHEET_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                            --region ${AWS_REGION}
+                        """
+                        try {
+                            sh(script: waitCommand)
+                            echo "Scan completed for image ${env.SPREADSHEET_DOCKER_IMAGE}."
+                        } catch (Exception e) {
+                            error "Failed while waiting for image scan completion: ${e.message}"
+                        }
+
+                        // Fetch the scan findings
+                        def describeCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.SPREADSHEET_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.SPREADSHEET_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findings
+                        """
+
+                        def getCriticalSeverityIssueCountCommand = """
+                        aws ecr describe-image-scan-findings \
+                        --repository-name ${env.SPREADSHEET_ECR_REPO_NAME} \
+                        --image-id imageDigest=${env.SPREADSHEET_IMAGE_DIGEST},imageTag=${IMAGE_TAG} \
+                        --region ${AWS_REGION} \
+                        --query imageScanFindings.findingSeverityCounts.CRITICAL
+                        """
+
+                        def imageScanFindings = sh(script: describeCommand, returnStdout: true)
+                        def getCriticalSeverityIssueCount = sh(script: getCriticalSeverityIssueCountCommand, returnStdout: true)
+
+                        def countStr = getCriticalSeverityIssueCount.trim()
+                        def count = (countStr == "null" || countStr == "") ? 0 : countStr.toInteger()
+
+                        def filePath = "scan_finding_criticals.json"
+
+                        writeFile file: filePath, text:"${imageScanFindings}"
+
+                        def issuesWithCriticalSeverity = sh(script: "jq '.[0:${count}]' ${filePath}", returnStdout: true).trim()
+
+                        env.SPREADSHEET_SCAN_FINDINGS = issuesWithCriticalSeverity
+
+                        echo "__________________________________image scan complete, printing severity counts____________________________________________"
+                        echo "Severity Counts: ${env.SPREADSHEET_SCAN_FINDINGS}"
+
+                        echo "__________________________________image scan STAGE COMPLETE____________________________________________"
+
+                    }
+                }
+            }
+        }
+
+        stage('Helm Lint') {
+            steps {
+                script {
+                    // Check if the tag condition is met
+                    def tagName = env.TAG_NAME ?: ''
+                    def deployTag = env.DEPLOY_TAG ?: ''
+                    def tagCheck = tagName && deployTag && tagName.contains(deployTag)
+                    
+                    if (tagCheck) {
+                        echo "Tag condition met, proceeding without manual approval."
+                        // Mark approval so that the Deploy stage can run
+                        env.MANUAL_APPROVAL = "true"
+                    } else {
+                        // Prompt for manual input if tag condition is not met
+                        try {
+                            timeout(time: 10, unit: 'SECONDS') {
+                                input message: 'Approve Helm Lint and Deployment?', ok: 'Proceed'
+                            }
+                            echo "Manual approval received."
+                            env.MANUAL_APPROVAL = "true"
+                        } catch (err) {
+                            echo "Manual input not provided within timeout. Skipping Helm Lint and Deployment."
+                            env.MANUAL_APPROVAL = "false"
+                            // Exit the stage early
+                            return
+                        }
+                    }
+                    
+                    // Proceed with Helm lint
+                    echo "Running Helm lint..."
+                    sh "helm lint ${env.HELM_CHART_DIRECTORY}"
+                    echo "Helm lint completed successfully."
+                }
+            }
+        }
+
+        stage('Deploy') {
+            when {
+                expression {
+                    def tagName = env.TAG_NAME ?: ''
+                    def deployTag = env.DEPLOY_TAG ?: ''
+                    def tagCheck = tagName && deployTag && tagName.contains(deployTag)
+                    def approved = (env.MANUAL_APPROVAL == "true")
+                    
+                    if (!(tagCheck || approved)) {
+                        echo "Neither tag condition met nor manual approval provided, skipping deployment."
+                    }
+                    return tagCheck || approved
+                }
+            }
+            steps {
+                script {
+                    echo "Proceeding to deployment on DEV cluster"
+                    echo "Git tag contains the deploy tag: ${DEPLOY_TAG}, proceeding to deployment...."
+                    echo "Evaluating deployment cluster/environment for TAG_NAME: ${env.TAG_NAME}"
+                    if (env.TAG_NAME.contains('dev')) {
+                        env.CLUSTER = 'dev'
+                    } else if (env.TAG_NAME.contains('qa')) {
+                        env.CLUSTER = 'qa'
+                    } else if (env.TAG_NAME.contains('stage')) {
+                        env.CLUSTER = 'stage'
+                    } else if (env.TAG_NAME.contains('prod')) {
+                        env.CLUSTER = 'prod'
+                    } else {
+                        error "Invalid TAG_NAME for deployment: ${env.TAG_NAME}"
+                    }
+
+                    // env.CLUSTER = 'dev'
+
+                    echo "Deploying to ${env.CLUSTER} cluster"
+
+                    def deploymentTimestamp = new Date().format(
+                        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                        TimeZone.getTimeZone('GMT+6')
+                    )
+                    def newDeploymentData = [
+                        docker_image_tag: IMAGE_TAG,
+                        image_digest: env.IMAGE_DIGEST,
+                        git_commit: GIT_COMMIT,
+                        deployment_timestamp: deploymentTimestamp,
+                        git_branch: env.BRANCH_NAME,
+                        build_number: BUILD_NUMBER.toString()
+                    ]
+                    echo "Deployment Data: ${newDeploymentData}"
+                    def s3Key = "${env.REPO_NAME}/${env.REPO_NAME}-deployment-history.json"
+                    def deploymentData = []
+
+                    try {
+                        withCredentials([file(credentialsId: "${env.CLUSTER}-kubeconfig", variable: 'KUBECONFIG_FILE')]) {
+                            echo "Found Cluster connection details, running helm upgrade...."
+                            sh """
+                            export KUBECONFIG=${KUBECONFIG_FILE}
+                            helm upgrade --install ${HELM_RELEASE_NAME} ${env.HELM_CHART_DIRECTORY} \
+                                --set ${env.HELM_TEMPLATE_NAME}.image.tag=${IMAGE_TAG} \
+                                --namespace ${NAMESPACE}
+                            """
+                        }
+
+                        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                            // Ensure the API directory exists in the S3 bucket
+                            sh """
+                            aws s3api head-object --bucket '${S3_BUCKET_NAME}' --key '${env.REPO_NAME}/' --region '${AWS_REGION}' || \
+                            aws s3api put-object --bucket '${S3_BUCKET_NAME}' --key '${env.REPO_NAME}/' --region '${AWS_REGION}'
+                            """
+
+                            // Fetch existing deployment history from S3
+                            sh """
+                            set +e
+                            aws s3 cp 's3://${S3_BUCKET_NAME}/${s3Key}' deployment_history.json --region '${AWS_REGION}'
+                            set -e
+                            """
+                        }
+
+                        if (fileExists('deployment_history.json')) {
+                            try {
+                                def fileContent = readFile(file: 'deployment_history.json')
+                                def existingData = readJSON(text: fileContent)
+                                if (existingData instanceof List) {
+                                    deploymentData = existingData
+                                } else {
+                                    echo "Warning: Existing deployment history is not a valid list. Overwriting."
+                                }
+                            } catch (Exception e) {
+                                echo "Error reading existing deployment history: ${e.message}. Overwriting."
+                            }
+                        } else {
+                            echo "No existing deployment history found. Creating a new file."
+                        }
+
+                        deploymentData.add(0, newDeploymentData)
+
+                        def updatedJson = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(deploymentData))
+                        writeFile file: 'deployment_history.json', text: updatedJson
+
+                        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                            sh """
+                            aws s3 cp deployment_history.json 's3://${S3_BUCKET_NAME}/${s3Key}' --region '${AWS_REGION}'
+                            """
+                        }
+                        echo 'Updated deployment history uploaded to S3 at s3://${S3_BUCKET_NAME}/${s3Key}'
+                        env.DEPLOYED = true
+
+                    } catch (Exception e) {
+                        error "Helm upgrade failed: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                def statusIcons = [SUCCESS: '\u2705', UNSTABLE: '\u26a0', FAILURE: '\u274c']
+                def colors = [SUCCESS: '#5DBCD2', UNSTABLE: '#aca620', FAILURE: '#ff0000']
+                def buildResult = currentBuild.currentResult
+                env.BUILD_STATUS_ICON = statusIcons[buildResult] ?: '\u1F648'
+                env.BUILD_STATUS_COLOR = colors[buildResult] ?: '#000000'
+
+                 // Upload the test results file to S3
+                if (env.TEST_RESULTS_FILE) {
+                    // def s3Key = "${env.REPO_NAME}/"
+                    def s3Path = "s3://${S3_BUCKET_NAME}/${env.REPO_NAME}/${env.UNIT_TEST_RESULT}"
+                    withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                        sh "aws s3 cp ${env.TEST_RESULTS_FILE} ${s3Path}"
+                    }
+                    env.TEST_RESULTS_S3_URL = "https://${S3_BUCKET_NAME}.s3.amazonaws.com/path/${s3Path}"
+                } else {
+                    env.TEST_RESULTS_S3_URL = "No test results file available to upload."
+                }
+            }
+        }
+
+        success {
+            script {
+                // env.UNIT_TEST_RESULTS = env.UNIT_TEST_RESULTS ?: (env.UNIT_TEST_RESULTS == "" ? "No test results found." : env.UNIT_TEST_RESULTS)
+
+                // withCredentials([string(credentialsId: 'google_chat_webhook', variable: 'GOOGLE_CHAT_WEBHOOK')]) {
+                echo "Build succeeded: Docker image ${env.PLATFORM_DOCKER_IMAGE}, ${env.SEED_JOB_DOCKER_IMAGE} & ${env.SPREADSHEET_DOCKER_IMAGE} pushed successfully."
+                def detailsLink = "(<a href='${env.BUILD_URL}console'>Details</a>)"
+                if (env.DEPLOYED == 'false') {
+                    // googlechatnotification message:"""${env.BUILD_STATUS_ICON} Build SUCCESS for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}.\nDocker image: ${env.DOCKER_IMAGE} pushed to ECR and scanned successfully.\n\nScan Findings(Critical Issues Only):\n```\n${env.SCAN_FINDINGS}\n```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\n\n(<${env.BUILD_URL}|Details>)""", 
+                    //     url: env.GOOGLE_CHAT_WEBHOOK
+                    
+                    emailext subject: "Jenkins Build Successful. ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}", body: "Hello,\n\n${env.BUILD_STATUS_ICON} Build SUCCESS for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}.\nDocker image: ${env.PLATFORM_DOCKER_IMAGE}, ${env.SEED_JOB_DOCKER_IMAGE} & ${env.SPREADSHEET_DOCKER_IMAGE} pushed to ECR and scanned successfully.\n\nScan Findings(Critical Issues Only):\n```\n${env.SCAN_FINDINGS}\n```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\n\nCheck the Build details here:\n${env.BUILD_URL}.\n\nRegards,\nDevOps", to: env.AUTHOR_EMAIL
+
+                } else {
+                    // googlechatnotification message:"""${env.BUILD_STATUS_ICON} Build SUCCESS for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}.\nDocker image: ${env.DOCKER_IMAGE} pushed to ECR, scanned successfully.\n\nScan Findings(Critical Issues Only):\n```\n${env.SCAN_FINDINGS}\n```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\nDeployed on ${env.CLUSTER} cluster. ${detailsLink}\n\n(<${env.BUILD_URL}|Details>)""",                              
+                    //     url: env.GOOGLE_CHAT_WEBHOOK
+
+                    emailext subject: "Jenkins Build Successful. ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}", body: "Hello,\n\n${env.BUILD_STATUS_ICON} Build SUCCESS for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}.\nDocker image: ${env.PLATFORM_DOCKER_IMAGE}, ${env.SEED_JOB_DOCKER_IMAGE} & ${env.SPREADSHEET_DOCKER_IMAGE} pushed to ECR, scanned successfully.\n\nScan Findings(Critical Issues Only):\n```\n${env.SCAN_FINDINGS}\n```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\nDeployed on ${env.CLUSTER} cluster. ${detailsLink}\n\nCheck the Build details here:\n${env.BUILD_URL}.\n\nRegards,\nDevOps", to: env.AUTHOR_EMAIL
+                }
+                // }
+            }
+        }
+
+        failure {
+            script {
+                def consoleLog = currentBuild.rawBuild.getLog(1000).join('\n')
+                def errorLogs = consoleLog.findAll(/(?m)^.*?(Exception|Error|Failed).*?\n(?:.*?\n)*/)
+                env.ERROR_LOGS = errorLogs ? errorLogs.join('\n') : "No ERROR logs found."
+                emailext subject: "Jenkins Build Failed. ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}", body: "${env.BUILD_STATUS_ICON} Build FAILURE for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}\nErrors: ``` ${env.ERROR_LOGS} ```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\n\nCheck the Build details here:\n${env.BUILD_URL}.\n\nRegards,\nDevOps", to: env.AUTHOR_EMAIL
+
+                // env.UNIT_TEST_RESULTS = env.UNIT_TEST_RESULTS ?: (env.UNIT_TEST_RESULTS == "" ? "No test results found." : env.UNIT_TEST_RESULTS)
+
+                // withCredentials([string(credentialsId: 'google_chat_webhook', variable: 'GOOGLE_CHAT_WEBHOOK')]) {
+                //     def consoleLog = currentBuild.rawBuild.getLog(1000).join('\n')
+                //     def errorLogs = consoleLog.findAll(/(?m)^.*?(Exception|Error|Failed).*?\n(?:.*?\n)*/)
+                //     env.ERROR_LOGS = errorLogs ? errorLogs.join('\n') : "No ERROR logs found."
+                //     echo "Build failed for branch: ${env.BRANCH_NAME}"
+                //     // def detailsLink = "(<a href='${env.BUILD_URL}console'>Details</a>)"
+                //     googlechatnotification message:"""${env.BUILD_STATUS_ICON} Build FAILURE for repository ${env.REPO_NAME}, branch: ${env.BRANCH_NAME}\nErrors: ``` ${env.ERROR_LOGS} ```\n\nUnit Test Results:\n\n${env.TEST_RESULTS_S3_URL}\n\n\n(<${env.BUILD_URL}|Details>)""", 
+                //         url: env.GOOGLE_CHAT_WEBHOOK
+                // }
+            }
+        }
+    }
+}

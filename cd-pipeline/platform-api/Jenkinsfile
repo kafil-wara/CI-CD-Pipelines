@@ -1,0 +1,139 @@
+pipeline {
+    agent { label 'local-build-agent' }
+
+    parameters {
+        choice(name: 'ENVIRONMENT', choices: ['dev', 'qa'], description: 'Select the target environment')
+    }
+
+    environment {
+        REMOTE_HOST = 'k8s-host.redacted.local'
+        REMOTE_USER = 'redacted'
+        SSH_CRED_ID = 'kubectl-key'
+        SSH_KEY_PATH = '/home/redacted/.ssh/kubectl_key'
+        GOOGLE_CHAT_WEBHOOK = credentials('devops-alerts-webhook')
+        PIPELINE_NAME = 'platform-api'
+
+        // ---- zot registry settings  ----
+        ZOT_REGISTRY = 'registry.redacted.local'
+        IMAGE_REPO   = 'redacted-platform-api' 
+        // If zot uses a self-signed cert or plain http behind TLS-terminator, set to false
+        ZOT_TLS_VERIFY = 'false'
+    }
+
+    stages {
+        stage('Configure Targets') {
+            steps {
+                script {
+                    def targetNs = ""
+                    def apiList = ""
+
+                    if (params.ENVIRONMENT == 'dev') {
+                        targetNs = "redacted-dev"
+                        apiList = "dev-redacted-platform-api dev-redacted-legacy-consumer dev-redacted-primary-consumer dev-redacted-secondary-consumer"
+                    }
+                    else if (params.ENVIRONMENT == 'qa') {
+                        targetNs = "redacted-qa"
+                        apiList = "qa-redacted-platform-api qa-redacted-legacy-consumer qa-redacted-platform-webclient qa-redacted-primary-consumer qa-redacted-secondary-consumer"
+                    }
+
+                    env.TARGET_NS = targetNs
+                    env.TARGET_DEPLOYMENTS = apiList
+                }
+            }
+        }
+
+        stage('Resolve Image Labels') {
+            steps {
+                script {
+                def imageTag = (params.ENVIRONMENT == 'dev') ? 'dev' : 'qa'
+                def imageRef = "${env.ZOT_REGISTRY}/${env.IMAGE_REPO}:${imageTag}"
+
+                def jsonLine = sh(
+                    returnStdout: true,
+                    script: """
+                    set -eu
+                    skopeo inspect --tls-verify=${env.ZOT_TLS_VERIFY} --config docker://${imageRef} | jq -c '{
+                        commit: (.config.Labels["org.opencontainers.image.revision"] // "N/A"),
+                        branch: (.config.Labels["org.opencontainers.image.source-branch"] // "N/A"),
+                        author: (.config.Labels["org.opencontainers.image.authors"] // "N/A")
+                    }'
+                    """
+                ).trim()
+
+                def meta = readJSON text: jsonLine
+                env.IMAGE_COMMIT = meta.commit
+                env.IMAGE_BRANCH = meta.branch
+                env.IMAGE_AUTHOR = meta.author
+
+                env.COMMIT_WITH_AUTHOR = "${env.IMAGE_COMMIT} - ${env.IMAGE_AUTHOR}"
+                }
+            }
+        }
+
+
+        stage('Restart Deployments') {
+            steps {
+                script {
+                    echo "Connecting to ${REMOTE_USER}@${REMOTE_HOST} using key ${SSH_KEY_PATH}..."
+
+                    sh '''
+ssh -i "$SSH_KEY_PATH" -o StrictHostKeyChecking=no "$REMOTE_USER@$REMOTE_HOST" \
+  "TARGET_NS='$TARGET_NS' TARGET_DEPLOYMENTS='$TARGET_DEPLOYMENTS' bash -s" << 'ENDSSH'
+set -euo pipefail
+
+NAMESPACE="$TARGET_NS"
+DEPLOYMENTS="$TARGET_DEPLOYMENTS"
+
+echo "Restarting deployments in $NAMESPACE: $DEPLOYMENTS"
+kubectl rollout restart deployment -n "$NAMESPACE" $DEPLOYMENTS
+
+for dep in $DEPLOYMENTS; do
+    echo "Waiting for rollout to finish for deployment/$dep..."
+    kubectl rollout status deployment "$dep" -n "$NAMESPACE"
+done
+ENDSSH
+                    '''
+                }
+            }
+        }
+
+        stage('Notify Google Chat') {
+            steps {
+                script {
+                    def finishedAt = new Date().format("yyyy-MM-dd HH:mm:ss z")
+                    def commitInfo = env.COMMIT_WITH_AUTHOR?.trim() ? env.COMMIT_WITH_AUTHOR : 'N/A'
+                    def gitBranch = env.IMAGE_BRANCH?.trim() ? env.IMAGE_BRANCH : 'N/A'
+                    def message = """Deployed on ${params.ENVIRONMENT}
+==========================================                    
+Project: *${env.PIPELINE_NAME}*
+Branch: *${gitBranch}*
+Commit Info: *${commitInfo}*
+Environment: *${params.ENVIRONMENT}*
+Deployed At: ${finishedAt}
+Build: ${env.BUILD_URL}""".stripIndent()
+
+                    googlechatnotification message: message, url: env.GOOGLE_CHAT_WEBHOOK
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            script {
+                def failedAt = new Date().format("yyyy-MM-dd HH:mm:ss z")
+                def commitInfo = env.COMMIT_WITH_AUTHOR?.trim() ? env.COMMIT_WITH_AUTHOR : 'N/A'
+                def gitBranch = env.IMAGE_BRANCH?.trim() ? env.IMAGE_BRANCH : 'N/A'
+                def message = """Deployment failed on ${params.ENVIRONMENT}
+Project: *${env.PIPELINE_NAME}*
+Branch: *${gitBranch}*
+Commit Info: *${commitInfo}*
+Environment: *${params.ENVIRONMENT}*
+Failed At: ${failedAt}
+Build: ${env.BUILD_URL}""".stripIndent()
+
+                googlechatnotification message: message, url: env.GOOGLE_CHAT_WEBHOOK
+            }
+        }
+    }
+}

@@ -1,0 +1,119 @@
+pipeline {
+    agent { label 'docker-build-machine' }
+
+    parameters {
+        string(name: 'API_NAME', description: 'Name of the project', defaultValue: 'redacted-sample-api')
+        // string(name: 'VERSIONS_TO_ROLLBACK', description: 'Number of deployments to rollback to', defaultValue: '1')
+        string(name: 'IMAGE_TAG', description: 'Tag for the Docker image', defaultValue: '')
+        string(name: 'DEPLOY_ENV', description: 'Cluster(dev/qa)', defaultValue: 'dev')
+    }
+
+    environment {
+        AWS_ACCOUNT_ID = '123456789012'
+        AWS_REGION = 'ap-southeast-1'
+        NAMESPACE = "default"
+        HELM_RELEASE_NAME = "v5"
+        HELM_CHART_DIRECTORY = "/home/ec2-user/helm"
+        S3_BUCKET_NAME = "redacted-deployment-history"
+        S3_BUCKET_KEY = "${params.API_NAME}"
+        DEPLOYMENT_HISTORY_FILE_NAME = "${params.API_NAME}-deployment-history.json"
+        ECR_REPO = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${API_NAME}"        
+        GOOGLE_CHAT_WEBHOOK = credentials('google_chat_webhook')
+    }
+
+    stages {
+        stage('Set Up') {
+            steps {
+                script {
+                    //helm template name
+                    def helmTemplateName = env.API_NAME.split('-').drop(1).collect { 
+                                it.capitalize() 
+                            }.join('')
+                    helmTemplateName = helmTemplateName[0].toLowerCase() + helmTemplateName.substring(1)
+
+                    echo "Extracted API Name for Helm template: ${helmTemplateName}"
+                    env.HELM_TEMPLATE_NAME = helmTemplateName
+                }       
+            }     
+        }
+
+        stage('Fetch Deployment History') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    // Fetch the JSON file from S3
+                    sh """
+                    set +e
+                    aws s3 cp 's3://${S3_BUCKET_NAME}/${S3_BUCKET_KEY}/${DEPLOYMENT_HISTORY_FILE_NAME}' deployment_history.json --region '${AWS_REGION}'
+                    set -e
+                    """
+                }
+                script {
+                    def fileContent = readFile(file: 'deployment_history.json')
+                    def deploymentHistory = readJSON(text: fileContent)
+                    def selectedDeployment = null
+
+                    if (params.IMAGE_TAG?.trim()) {
+                        // Filter for the object with the matching docker_image_tag
+                        selectedDeployment = deploymentHistory.find { it.docker_image_tag == params.IMAGE_TAG }
+                    } else {
+                        // Use the 2nd item if available; otherwise fallback to the first item
+                        selectedDeployment = deploymentHistory.size() > 1 ? deploymentHistory[1] : deploymentHistory[0]
+                    }
+
+                    if (!selectedDeployment) {
+                        error "No matching deployment history found."
+                    }
+
+                    def deploymentTimestamp = new Date().format(
+                        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                        TimeZone.getTimeZone('GMT+6')
+                    )
+
+                    // Populate newDeploymentData based on the selected JSON object
+                    def newDeploymentData = [
+                        docker_image_tag      : selectedDeployment.docker_image_tag,
+                        image_digest          : selectedDeployment.image_digest,
+                        git_commit            : selectedDeployment.git_commit,
+                        deployment_timestamp  : deploymentTimestamp,
+                        git_branch            : selectedDeployment.git_branch,
+                        build_number          : selectedDeployment.build_number + '-RB'
+                    ]
+                    env.IMAGE_TAG_TO_DEPLOY = newDeploymentData.docker_image_tag
+
+                    echo "New Deployment Data: ${newDeploymentData}"
+
+                    deploymentHistory.add(0, newDeploymentData)
+
+                    echo "Updated the deployment-history.json with new deployment data. Waiting to be synced with S3..."
+                }
+            }
+        }
+
+
+        stage('Deploy(Rollback)') {
+            steps {
+                script {
+                    //prepare history data
+                    //deploy - update s3
+
+                    echo "Deploying to ${env.DEPLOY_ENV} cluster, ${env.API_NAME}, image tag: ${env.IMAGE_TAG_TO_DEPLOY}"
+                    try {
+                        withCredentials([file(credentialsId: "${params.DEPLOY_ENV}-kubeconfig", variable: 'KUBECONFIG_FILE')]) {
+                            echo "Found Cluster connection details, running helm upgrade...."
+                            sh """
+                            export KUBECONFIG=${KUBECONFIG_FILE}
+                            helm upgrade --install ${HELM_RELEASE_NAME} ${env.HELM_CHART_DIRECTORY} \
+                                --set ${env.HELM_TEMPLATE_NAME}.image.tag=${env.IMAGE_TAG_TO_DEPLOY} \
+                                --namespace ${NAMESPACE}
+                            """
+                        }
+                    }
+
+                    catch (Exception e) {
+                        error "Helm upgrade failed: ${e.message}"
+                    }
+                }
+            }
+        }
+    }
+}

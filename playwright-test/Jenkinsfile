@@ -1,0 +1,307 @@
+pipeline {
+    agent {label 'local-build-agent'}
+
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'develop', description: 'Branch to build from')
+        text(name: 'PIPELINE_CONFIG', defaultValue: '''
+{
+    "name": "Playwright .NET Pipeline",
+    "type": "sequence",
+    "stages": [        
+        {
+            "name": "Run .NET Tests",
+            "type": "sequence",
+            "stages": [
+                {
+                    "name": "Test: StepByStep_NavigateThroughAllSteps",
+                    "type": "command",
+                    "script": "docker run --rm --ipc=host -v /home/redacted/playwright-test-results/traces:/app/playwright-tests/traces -v /home/redacted/playwright-test-results/screenshots:/app/playwright-tests/screenshots -v /home/redacted/playwright-test-results/reports:/app/playwright-tests/reports ${DOCKER_IMAGE}"
+                }
+            ]
+        }
+    ]
+}     
+        ''', description: 'JSON configuration for pipeline stages')
+        text(
+            name: 'DOCKER_ENV_VARS', 
+            defaultValue: '''Env_environment=dev
+Env_environment=dev
+Env_dev_UserInfo_Email=qa-user@redacted.local
+Env_dev_UserInfo_CompanyId=
+Env_dev_UserInfo_PackageCode=REDACTED_PKG_1|REDACTED_PKG_2|REDACTED_PKG_3|REDACTED_PKG_4|REDACTED_PKG_5|REDACTED_PKG_6|REDACTED_PKG_7|REDACTED_PKG_8|REDACTED_PKG_9
+Env_qa_UserInfo_Email=qa-user@redacted.local
+Env_qa_UserInfo_CompanyId=
+Env_qa_UserInfo_PackageCode=REDACTED_PKG_1|REDACTED_PKG_6
+BrowserConfig_Browser=firefox
+BrowserConfig_ViewPortWidth=1920
+BrowserConfig_ViewPortHeight=1080
+BrowserConfig_Timeout=60000
+BrowserConfig_SlowMo=0
+BrowserConfig_Headless=true
+IssetEnvVariables=true''',
+            description: 'Environment variables for Docker container (one per line, format: KEY=VALUE)'
+        )
+        string(name: 'TEST_CASES', defaultValue: '', description: 'Comma-separated list of test script keys from package.json (legacy parameter)')
+        string(name: 'DOCKER_IMAGE_TAG', defaultValue: 'latest', description: 'Docker image tag to use (will be updated if image is built)')
+        string(name: 'EMAIL_RECIPIENTS', defaultValue: 'automation@redacted.local,developers@redacted.local,sqa@redacted.local,pdm@redacted.local', description: 'Comma-separated email addresses to notify')
+    }
+    
+    environment {
+        ECR_REPO = '123456789012.dkr.ecr.us-east-1.amazonaws.com/redacted-platform-api'
+        AWS_DEFAULT_REGION = 'us-east-1'
+        TEST_RESULT_SOURCE_DIR = "/home/redacted/playwright-test-results"
+        RESULT_OUTPUT_DIR_NAS = "/mnt/nas/build-${env.BUILD_NUMBER}"
+        REPO_URL = 'https://bitbucket.org/redacted/redacted-platform-api.git'
+    }
+    
+    stages {
+        stage('Checkout Code') {
+            steps {
+                script {
+                    echo "Checking out code from branch: ${params.BRANCH}"
+                    echo "Using latest commit from branch"
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: "*/${params.BRANCH}"]],
+                        userRemoteConfigs: [[
+                            url: env.REPO_URL,
+                            credentialsId: 'bitbucket-creds'
+                        ]]
+                    ])
+                    
+                    sh 'pwd'
+                    sh 'git log -1 --oneline'
+                    
+                    def commitHash = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
+                    echo "Captured commit hash: ${commitHash}"
+                    
+                    def commitAuthor = sh(returnStdout: true, script: 'git log -1 --pretty=format:"%an"').trim()
+                    echo "Captured commit author: ${commitAuthor}"
+
+                    env.ACTUAL_COMMIT = commitHash
+                    env.COMMIT_AUTHOR = commitAuthor
+                    echo "Building commit: ${env.ACTUAL_COMMIT} by ${env.COMMIT_AUTHOR}"
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    env.DOCKER_IMAGE = "playwright-test:${env.ACTUAL_COMMIT}"
+                    echo "Building Docker image: ${env.DOCKER_IMAGE}"
+                    sh """
+                    pwd
+                    ls -lah
+                    cd Redacted.Platform.Api
+                    pwd
+                    ls -lah
+                    docker buildx use playwright
+                    docker buildx build --load --no-cache -t ${env.DOCKER_IMAGE} -f ./Redacted.Automation.Playwright/Dockerfile .
+                    """
+                }
+            }
+        }
+        
+        stage('Execute Dynamic Pipeline') {
+            steps {
+                script {
+                    def pipelineConfig = readJSON text: params.PIPELINE_CONFIG
+                    echo "Starting with Docker image: ${env.DOCKER_IMAGE}"
+                    sh 'ls -lah'
+                    sh 'pwd'
+                    runStage(pipelineConfig, env.DOCKER_IMAGE)
+                }
+            }
+        }
+
+        stage('Copy Test Results to NAS') {
+            steps {
+                script {
+                    def timestamp = new Date().format('yyyyMMdd-HHmmss')
+                    
+                    echo "Copying test results to: ${env.RESULT_OUTPUT_DIR_NAS}"
+                    
+                    def sourceDir = "${env.TEST_RESULT_SOURCE_DIR}"
+                    
+                    sh """
+                        mkdir -p ${env.RESULT_OUTPUT_DIR_NAS}
+                        echo "Directory created/verified: ${env.RESULT_OUTPUT_DIR_NAS}"
+
+                        if [ -d "${sourceDir}" ]; then
+                            cp -r ${sourceDir}/* ${env.RESULT_OUTPUT_DIR_NAS}/ || echo "No files to copy"
+                            echo "Files copied successfully to ${env.RESULT_OUTPUT_DIR_NAS}"
+                            
+                            cat > ${env.RESULT_OUTPUT_DIR_NAS}/build-info.txt << 'EOFMARKER'
+Build Number: ${env.BUILD_NUMBER}
+Build URL: ${env.BUILD_URL}
+Timestamp: ${timestamp}
+Branch: ${params.BRANCH}
+EOFMARKER
+                            
+                            echo "Build info file created"
+                            ls -lah ${env.RESULT_OUTPUT_DIR_NAS}
+                        else
+                            echo "Warning: Source directory ${sourceDir} does not exist"
+                        fi
+                    """
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            script {
+                echo "Pipeline execution completed"
+                // echo "Final Docker image used: ${env.DOCKER_IMAGE}"
+                
+                def nasURL = "\\\\nas.redacted.local\\testreport\\build-${env.BUILD_NUMBER}"
+                
+                // Extract test summary line from console log
+                def testSummary = ""
+                try {
+                    def logLines = currentBuild.rawBuild.getLog(2000)
+                    def summaryLine = logLines.find { it =~ /Redacted\.Automation\.Playwright\s+Total:\s+\d+,\s+Errors:\s+\d+,\s+Failed:\s+\d+,\s+Skipped:\s+\d+,\s+Not Run:\s+\d+,\s+Time:/ }
+                    if (summaryLine) {
+                        // Remove timestamp and ANSI color codes
+                        testSummary = summaryLine.replaceFirst(/^\[[\d\-:TZ.]+\]\s*/, '')
+                                                  .replaceAll(/\u001B\[[0-9;]*m/, '')
+                                                  .trim()
+                    }
+                } catch (Exception ex) {
+                    echo "Could not extract test summary: ${ex.message}"
+                }
+                
+                // Send email notification
+                try {
+                    echo "Attempting to send email to: ${params.EMAIL_RECIPIENTS}"
+                    emailext(
+                        subject: "Pipeline ${currentBuild.fullDisplayName} - ${currentBuild.currentResult}",
+                        body: """
+                            <html>
+                            <body>
+                                <h2>Pipeline Execution Report</h2>
+                                <p><strong>Job:</strong> ${env.JOB_NAME}</p>
+                                <p><strong>Build Number:</strong> ${env.BUILD_NUMBER}</p>
+                                <p><strong>Status:</strong> ${currentBuild.currentResult}${testSummary ? " - ${testSummary}" : ""}</p>
+                                <p><strong>Duration:</strong> ${currentBuild.durationString}</p>
+                                <p><strong>Docker Image:</strong> ${env.DOCKER_IMAGE}</p>
+                                <br/>
+                                <h3>Test Results & Artifacts</h3>
+                                <p><strong>Test Report URL:</strong> <a href="${nasURL}">${nasURL}</a></p>
+                                <br/>
+                                <p><a href="${env.BUILD_URL}">View Jenkins Build</a></p>
+                                <p><a href="${env.BUILD_URL}console">View Console Output</a></p>
+                            </body>
+                            </html>
+                        """,
+                        to: params.EMAIL_RECIPIENTS,
+                        mimeType: 'text/html',
+                        attachLog: false,
+                        compressLog: false
+                    )
+                    echo "Email sent successfully"
+                } catch (Exception e) {
+                    echo "Failed to send email: ${e.message}"
+                    echo "Email configuration may need to be updated in Jenkins settings"
+                }
+            }
+        }
+        success {
+            echo "Pipeline succeeded"
+        }
+        failure {
+            echo "Pipeline failed"
+        }
+    }
+}
+
+// Helper function to recursively execute stages
+def runStage(stageData, dockerImage) {
+    if (stageData.type == 'command') {
+        stage(stageData.name) {
+            echo "Running: ${stageData.script}"
+            echo "Using Docker Image: ${dockerImage}"
+            
+            if (stageData.script.trim().startsWith('docker build')) {
+                echo "Detected docker build command - updating Docker image reference"
+                
+                sh stageData.script
+                
+                def tagMatch = (stageData.script =~ /-t\s+([^\s]+)|--tag[=\s]+([^\s]+)/)
+                if (tagMatch) {
+                    def newImage = tagMatch[0][1] ?: tagMatch[0][2]
+                    dockerImage = newImage
+                    env.DOCKER_IMAGE = newImage
+                    echo "Docker image updated to: ${dockerImage}"
+                }
+            } else {
+                def scriptToRun = stageData.script.replaceAll('\\$\\{DOCKER_IMAGE\\}', dockerImage ?: '')
+                                                  .replaceAll('\\$DOCKER_IMAGE', dockerImage ?: '')
+
+                if (scriptToRun.trim().startsWith('docker run')) {
+                    scriptToRun = injectDockerEnvVars(scriptToRun)
+                }
+                
+                try {
+                    sh 'ls -lah'
+                    sh 'pwd'
+                    def result = sh(script: scriptToRun, returnStatus: true)
+                    
+                    if (result != 0) {
+                        echo "Command exited with status ${result}"
+                        currentBuild.result = 'UNSTABLE'
+                        env.TEST_FAILED = 'true'
+                    } else {
+                        echo "Command completed successfully"
+                    }
+                } finally {
+                    sh "rm -f ${WORKSPACE}/.docker_env_${BUILD_NUMBER} || true"
+                }
+            }
+        }
+    } else if (stageData.type == 'sequence') {
+        stageData.stages.each { child ->
+            runStage(child, dockerImage)
+        }
+    } else if (stageData.type == 'parallel') {
+        def branches = [:]
+        stageData.stages.each { child ->
+            def childCopy = child
+            def currentImage = dockerImage
+            branches[childCopy.name] = {
+                runStage(childCopy, currentImage)
+            }
+        }
+        stage(stageData.name) {
+            parallel branches
+        }
+    } else {
+        error "Unknown stage type: ${stageData.type}"
+    }
+}
+
+def injectDockerEnvVars(String dockerRunCmd) {
+    if (!params.DOCKER_ENV_VARS || params.DOCKER_ENV_VARS.trim().isEmpty()) {
+        echo "No environment variables to inject"
+        return dockerRunCmd
+    }
+    
+    def envFile = "${WORKSPACE}/.docker_env_${BUILD_NUMBER}"
+    writeFile file: envFile, text: params.DOCKER_ENV_VARS
+    
+    echo "Created environment file: ${envFile}"
+    echo "Environment variables to be injected:"
+    echo params.DOCKER_ENV_VARS
+    
+    def modifiedCmd = dockerRunCmd.replaceFirst(
+        /docker\s+run\s+/,
+        "docker run --env-file ${envFile} "
+    )
+    
+    echo "Modified docker command:"
+    echo modifiedCmd
+    
+    return modifiedCmd
+}

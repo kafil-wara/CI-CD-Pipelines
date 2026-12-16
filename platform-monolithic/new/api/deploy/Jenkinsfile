@@ -1,0 +1,303 @@
+pipeline {
+    agent { label 'docker-build-machine' }
+    
+    parameters {
+        string(name: 'BRANCH', defaultValue: 'develop', description: 'Branch to build from')
+        string(name: 'COMMIT_HASH', defaultValue: '', description: 'Specific commit hash (leave empty for latest)')
+        choice(name: 'CLUSTER', choices: ['dev', 'qa'], description: 'Target cluster/environment')
+        booleanParam(name: 'DEPLOY', defaultValue: false, description: 'Deploy to cluster after build')
+    }
+    
+    environment {
+        // Repository configuration
+        REPO_URL = 'https://bitbucket.org/redacted/redacted-platform-api.git'
+        REPO_NAME = 'redacted-platform-api'
+        
+        // Docker configuration
+        DOCKERFILE_PATH = './Applications/Redacted.Platform.Api/Dockerfile'  // Hardcode your Dockerfile directory
+        AWS_REGION = credentials('AWS_REGION_CICD')
+        AWS_ACCOUNT_ID = credentials('AWS_ACCOUNT_ID')
+
+
+        // PROJECT BASED SETTINGS - NEEDS TO BE UPDATED PER PROJECT
+        PLATFORM_ECR_REPO = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/redacted-platform-api"
+        
+        // Kubernetes cluster SSH configurations
+        DEV_SSH_HOST = 'dev-k8s-host.example.com'
+        DEV_SSH_USER = 'deploy-user'
+        DEV_SSH_CREDS = 'dev-ssh-credentials'
+        DEV_KUBECONFIG = '/path/to/dev/kubeconfig'
+        DEV_NAMESPACE = 'default'
+        DEV_DEPLOY_SCRIPT = '''
+export KUBECONFIG=/path/to/dev/kubeconfig
+echo "Restarting deployments in namespace: default"
+for deployment in deployment1 deployment2; do
+    echo "Restarting deployment: $deployment"
+    kubectl rollout restart deployment/$deployment -n default
+    kubectl rollout status deployment/$deployment -n default
+done
+'''
+        
+        QA_SSH_HOST = 'qa-k8s-host.example.com'
+        QA_SSH_USER = 'deploy-user'
+        QA_SSH_CREDS = 'qa-ssh-credentials'
+        QA_KUBECONFIG = '/path/to/qa/kubeconfig'
+        QA_NAMESPACE = 'default'
+        QA_DEPLOY_SCRIPT = '''
+export KUBECONFIG=/path/to/qa/kubeconfig
+echo "Restarting deployments in namespace: default"
+for deployment in deployment1 deployment2; do
+    echo "Restarting deployment: $deployment"
+    kubectl rollout restart deployment/$deployment -n default
+    kubectl rollout status deployment/$deployment -n default
+done
+'''
+                
+        // Google Chat webhook
+        GOOGLE_CHAT_WEBHOOK = credentials('google_chat_webhook')
+        
+        // Build status icon
+        BUILD_STATUS_ICON = '✅'
+    }
+    
+    stages {
+        stage('Send Build Start Notification') {
+            steps {
+                script {
+                    sendGoogleChatNotification(
+                        "Jenkins Build Started - ${env.REPO_NAME}",
+                        "Hello,\n\nYour build has been triggered for *${env.REPO_NAME}*, branch: *${params.BRANCH}*.\n\nCluster: *${params.CLUSTER}*\nDeploy: *${params.DEPLOY}*\n\nYou will be notified once it completes.\n\nCheck the build details here:\n${env.BUILD_URL}\n\nRegards,\nDevOps"
+                    )
+                }
+            }
+        }
+        
+        stage('Checkout Code') {
+            steps {
+                script {
+                    echo "Checking out code from branch: ${params.BRANCH}"
+                    
+                    if (params.COMMIT_HASH) {
+                        echo "Using specific commit hash: ${params.COMMIT_HASH}"
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: params.COMMIT_HASH]],
+                            userRemoteConfigs: [[
+                                url: env.REPO_URL,
+                                credentialsId: 'bitbucket-creds'
+                            ]]
+                        ])
+                    } else {
+                        echo "Using latest commit from branch"
+                        checkout([
+                            $class: 'GitSCM',
+                            branches: [[name: "*/${params.BRANCH}"]],
+                            userRemoteConfigs: [[
+                                url: env.REPO_URL,
+                                credentialsId: 'bitbucket-creds'
+                            ]]
+                        ])
+                    }
+                    
+                    // Debug: check current directory
+                    sh 'pwd'
+                    sh 'git log -1 --oneline'
+                    
+                    // Get the actual commit hash after checkout
+                    def commitHash = sh(returnStdout: true, script: 'git rev-parse --short=7 HEAD').trim()
+                    echo "Captured commit hash: ${commitHash}"
+                    
+                    env.ACTUAL_COMMIT = commitHash
+                    echo "Building commit: ${env.ACTUAL_COMMIT}"
+                    env.DOCKER_IMAGE = "${env.PLATFORM_ECR_REPO}:dev-${env.ACTUAL_COMMIT}"
+                    echo "Docker image will be: ${env.DOCKER_IMAGE}"
+                }
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo "Building Docker image: ${env.DOCKER_IMAGE}"
+                    sh """
+                    docker build -t ${env.DOCKER_IMAGE} -f ${env.DOCKERFILE_PATH} .
+                    """
+                }
+            }
+        }
+        
+        stage('Login to AWS ECR') {
+            steps {
+                echo "Logging in to AWS ECR..."
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', credentialsId: 'ECR-TEST']]) {
+                    sh """
+                    aws ecr get-login-password --region ${env.AWS_REGION} | docker login --username AWS --password-stdin ${env.PLATFORM_ECR_REPO}
+                    """
+                }
+            }
+        }
+
+        stage('Push Docker Image to ECR') {
+            steps {
+                echo "Pushing Docker image ${env.DOCKER_IMAGE} to ECR..."
+                script {
+                    def pushOutput = sh(
+                        script: "docker push ${env.DOCKER_IMAGE}",
+                        returnStdout: true
+                    ).trim()
+                    echo "Docker push output:\n${pushOutput}"
+
+                    // Extract the digest (e.g., sha256:abc123...)
+                    def digestMatch = pushOutput =~ /digest:\s(sha256:[a-f0-9]+)/
+                    if (digestMatch) {
+                        env.IMAGE_DIGEST = digestMatch[0][1]
+                        echo "Image digest captured: ${env.IMAGE_DIGEST}"
+                    } else {
+                        error("Failed to capture the image digest.")
+                    }
+                }
+            }
+        }
+
+        stage('Clean Up Docker Images') {
+            steps {
+                echo "Cleaning up Docker images..."
+                sh "docker rmi ${env.DOCKER_IMAGE}"
+            }
+        }
+        
+        stage('Deploy to Cluster') {
+            when {
+                expression { params.DEPLOY == true }
+            }
+            steps {
+                script {
+                    echo "Deploying to ${params.CLUSTER} cluster..."
+                    
+                    def sshHost = ''
+                    def sshUser = ''
+                    def sshCreds = ''
+                    def deployScript = ''
+                    
+                    // Select cluster configuration
+                    switch(params.CLUSTER) {
+                        case 'dev':
+                            sshHost = env.DEV_SSH_HOST
+                            sshUser = env.DEV_SSH_USER
+                            sshCreds = env.DEV_SSH_CREDS
+                            deployScript = env.DEV_DEPLOY_SCRIPT
+                            break
+                        case 'qa':
+                            sshHost = env.QA_SSH_HOST
+                            sshUser = env.QA_SSH_USER
+                            sshCreds = env.QA_SSH_CREDS
+                            deployScript = env.QA_DEPLOY_SCRIPT
+                            break
+                    }
+                    
+                    // SSH to cluster host and run deployment script
+                    sshagent(credentials: [sshCreds]) {
+                        sh """
+                        ssh -o StrictHostKeyChecking=no ${sshUser}@${sshHost} << 'ENDSSH'
+${deployScript}
+ENDSSH
+                        """
+                    }
+                    
+                    echo "Deployment to ${params.CLUSTER} completed successfully"
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            script {
+                def message = ""
+                if (params.DEPLOY) {
+                    message = """Hello,
+
+${env.BUILD_STATUS_ICON} Build *SUCCESS* for repository *${env.REPO_NAME}*, branch: *${params.BRANCH}*.
+
+Docker image: `${env.DOCKER_IMAGE}` pushed to ECR successfully.
+Image Digest: `${env.IMAGE_DIGEST}`
+
+*Deployed on ${params.CLUSTER} cluster.*
+
+Check the build details here:
+${env.BUILD_URL}
+
+Regards,
+DevOps"""
+                } else {
+                    message = """Hello,
+
+${env.BUILD_STATUS_ICON} Build *SUCCESS* for repository *${env.REPO_NAME}*, branch: *${params.BRANCH}*.
+
+Docker image: `${env.DOCKER_IMAGE}` pushed to ECR successfully.
+Image Digest: `${env.IMAGE_DIGEST}`
+
+Check the build details here:
+${env.BUILD_URL}
+
+Regards,
+DevOps"""
+                }
+                
+                sendGoogleChatNotification(
+                    "Jenkins Build Successful - ${env.REPO_NAME}",
+                    message
+                )
+            }
+        }
+        
+        failure {
+            script {
+                env.BUILD_STATUS_ICON = '❌'
+                sendGoogleChatNotification(
+                    "Jenkins Build Failed - ${env.REPO_NAME}",
+                    """Hello,
+
+${env.BUILD_STATUS_ICON} Build *FAILED* for repository *${env.REPO_NAME}*, branch: *${params.BRANCH}*.
+
+Check the build details here:
+${env.BUILD_URL}
+
+Regards,
+DevOps"""
+                )
+            }
+        }
+    }
+}
+
+def sendGoogleChatNotification(String title, String message) {
+    def payload = """
+    {
+        "cards": [
+            {
+                "header": {
+                    "title": "${title}"
+                },
+                "sections": [
+                    {
+                        "widgets": [
+                            {
+                                "textParagraph": {
+                                    "text": "${message.replaceAll('"', '\\\\"').replaceAll('\n', '\\\\n')}"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]
+    }
+    """
+    
+    sh """
+    curl -X POST -H 'Content-Type: application/json' \
+    -d '${payload}' \
+    '${env.GOOGLE_CHAT_WEBHOOK}'
+    """
+}
